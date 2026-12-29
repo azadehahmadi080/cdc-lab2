@@ -16,7 +16,16 @@ vc = {}                                         # vector clock: node -> counter
 sent = 0                                        # how many messages this node has created
 log = []                                        # messages in the order we received them
 received = set()                                # ids of messages already in the log
+waiting = []                                    # messages that arrived too early
 outbox = {peer: queue.Queue() for peer in PEERS}
+
+
+def count_seen():
+    """How many messages from each node are in my log."""
+    seen = {}
+    for message in log:
+        seen[message["from"]] = seen.get(message["from"], 0) + 1
+    return seen
 
 
 def say(text):
@@ -24,9 +33,10 @@ def say(text):
     with lock:
         lamport += 1                            # sending is one event, even with two receivers
         sent += 1
+        seen = count_seen()                     # what I had before this message
         vc[NODE_ID] = vc.get(NODE_ID, 0) + 1    # sending adds 1 to my own counter
         message = {"id": f"{NODE_ID}:{sent}", "text": text, "from": NODE_ID, "lamport": lamport,
-                   "vc": dict(vc)}                       # a copy, so it never changes later
+                   "vc": dict(vc), "seen": seen}                       # a copy, so it never changes later
         received.add(message["id"])
         log.append(message)
         for q in outbox.values():
@@ -34,16 +44,30 @@ def say(text):
 
 
 def receive(message):
-    global lamport
     with lock:
-        if message["id"] in received:           # duplicate: ignore, the clock does not change
+        if message["id"] in received:           # duplicate: ignore, the clocks do not change
             return
         received.add(message["id"])
-        lamport = max(lamport, message["lamport"]) + 1
-        for node, count in message["vc"].items():
-            vc[node] = max(vc.get(node, 0), count)
-        vc[NODE_ID] = vc.get(NODE_ID, 0) + 1    # receiving also adds 1
-        log.append(message)                     # keeps the sender's clocks
+        waiting.append(message)
+        show_ready()
+
+
+def show_ready():
+    """Show every waiting message whose earlier messages are all in the log."""
+    global lamport
+    progress = True
+    while progress:                             # one shown message can unlock another
+        progress = False
+        for message in list(waiting):
+            seen = count_seen()
+            if all(seen.get(node, 0) >= count for node, count in message["seen"].items()):
+                waiting.remove(message)
+                lamport = max(lamport, message["lamport"]) + 1
+                for node, count in message["vc"].items():
+                    vc[node] = max(vc.get(node, 0), count)
+                vc[NODE_ID] = vc.get(NODE_ID, 0) + 1
+                log.append(message)             # keeps the sender's clocks
+                progress = True
 
 
 def sender(peer):
