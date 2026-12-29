@@ -12,6 +12,7 @@ PEERS = os.environ["PEERS"].split(",")          # e.g. ["node-b:8000", "node-c:8
 
 lock = threading.Lock()                         # protects everything below
 lamport = 0
+vc = {}                                         # vector clock: node -> counter
 sent = 0                                        # how many messages this node has created
 log = []                                        # messages in the order we received them
 received = set()                                # ids of messages already in the log
@@ -23,7 +24,9 @@ def say(text):
     with lock:
         lamport += 1                            # sending is one event, even with two receivers
         sent += 1
-        message = {"id": f"{NODE_ID}:{sent}", "text": text, "from": NODE_ID, "lamport": lamport}
+        vc[NODE_ID] = vc.get(NODE_ID, 0) + 1    # sending adds 1 to my own counter
+        message = {"id": f"{NODE_ID}:{sent}", "text": text, "from": NODE_ID, "lamport": lamport,
+                   "vc": dict(vc)}                       # a copy, so it never changes later
         received.add(message["id"])
         log.append(message)
         for q in outbox.values():
@@ -37,7 +40,10 @@ def receive(message):
             return
         received.add(message["id"])
         lamport = max(lamport, message["lamport"]) + 1
-        log.append(message)                     # keeps the sender's Lamport number
+        for node, count in message["vc"].items():
+            vc[node] = max(vc.get(node, 0), count)
+        vc[NODE_ID] = vc.get(NODE_ID, 0) + 1    # receiving also adds 1
+        log.append(message)                     # keeps the sender's clocks
 
 
 def sender(peer):
