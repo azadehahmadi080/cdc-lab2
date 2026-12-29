@@ -17,6 +17,8 @@ sent = 0                                        # how many messages this node ha
 log = []                                        # messages in the order we received them
 received = set()                                # ids of messages already in the log
 waiting = []                                    # messages that arrived too early
+store = {}                                      # key -> list of versions {"value", "vc"}
+used = {}                                       # key -> highest counter this node has used
 outbox = {peer: queue.Queue() for peer in PEERS}
 
 
@@ -70,11 +72,36 @@ def show_ready():
                 progress = True
 
 
+def covers(x, y):
+    """True if clock x is equal to or after clock y."""
+    return all(x.get(node, 0) >= count for node, count in y.items())
+
+
+def add_version(key, new):
+    """Keep every version unless another one is after it."""
+    versions = store.get(key, [])
+    if any(covers(old["vc"], new["vc"]) for old in versions):
+        return                                  # duplicate or out of date
+    store[key] = [old for old in versions if not covers(new["vc"], old["vc"])] + [new]
+
+
+def put(key, value, context):
+    with lock:
+        clock = dict(context)                   # what the client has read
+        used[key] = max(used.get(key, 0), clock.get(NODE_ID, 0)) + 1
+        clock[NODE_ID] = used[key]              # never the same counter twice
+        version = {"value": value, "vc": clock}
+        add_version(key, version)
+        for q in outbox.values():
+            q.put({"key": key, "version": version})
+
+
 def sender(peer):
     """Background thread: deliver messages to one peer, retry until it succeeds."""
     while True:
         message = outbox[peer].get()
-        request = urllib.request.Request(f"http://{peer}/message", json.dumps(message).encode(),
+        path = "/replicate" if "key" in message else "/message"
+        request = urllib.request.Request(f"http://{peer}{path}", json.dumps(message).encode(),
                                          {"Content-Type": "application/json"})
         while True:
             try:
@@ -103,11 +130,27 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 messages = list(log)
             return self.reply(200, {"messages": messages})
+        if self.path.startswith("/kv/"):
+            with lock:
+                versions = list(store.get(self.path[4:], []))
+            return self.reply(200, {"versions": versions})
+        self.reply(404, {"error": "not found"})
+
+    def do_PUT(self):
+        if self.path.startswith("/kv/"):
+            data = self.body()
+            put(self.path[4:], data["value"], data.get("context", {}))
+            return self.reply(200, {"ok": True})
         self.reply(404, {"error": "not found"})
 
     def do_POST(self):
         if self.path == "/say":                 # from a client
             say(self.body()["text"])
+            return self.reply(200, {"ok": True})
+        if self.path == "/replicate":           # a version from another node
+            data = self.body()
+            with lock:
+                add_version(data["key"], data["version"])
             return self.reply(200, {"ok": True})
         if self.path == "/message":             # from another node
             receive(self.body())
