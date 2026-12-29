@@ -20,6 +20,12 @@ waiting = []                                    # messages that arrived too earl
 store = {}                                      # key -> list of versions {"value", "vc"}
 used = {}                                       # key -> highest counter this node has used
 outbox = {peer: queue.Queue() for peer in PEERS}
+names = [peer.split(":")[0] for peer in PEERS]  # "node-b:8000" -> "node-b"
+balance = 1000
+transfers_sent = 0
+transfers_received = set()                      # ids, so money is never added twice
+snapshots = {}                                  # id -> what this node recorded
+started = 0                                     # snapshots started here
 
 
 def count_seen():
@@ -96,11 +102,48 @@ def put(key, value, context):
             q.put({"key": key, "version": version})
 
 
+def transfer(to, amount):
+    global balance, transfers_sent
+    with lock:
+        balance -= amount                       # the money leaves at once
+        transfers_sent += 1
+        outbox[PEERS[names.index(to)]].put({"path": "/money", "from": NODE_ID, "amount": amount,
+                                            "id": f"{NODE_ID}:{transfers_sent}"})
+
+
+def receive_money(message):
+    global balance
+    with lock:
+        if message["id"] in transfers_received:
+            return
+        transfers_received.add(message["id"])
+        balance += message["amount"]
+        for snap in snapshots.values():         # still recording this channel: it was in flight
+            if message["from"] in snap["recording"]:
+                snap["in_flight"][message["from"]].append(message["amount"])
+
+
+def record(sid):
+    """Save my balance and send a marker to everyone. The caller holds the lock."""
+    snapshots[sid] = {"balance": balance, "in_flight": {name: [] for name in names},
+                      "recording": set(names)}
+    for q in outbox.values():                   # same queue as money, so the order is kept (FIFO)
+        q.put({"path": "/marker", "from": NODE_ID, "snapshot": sid})
+
+
+def receive_marker(message):
+    with lock:
+        sid = message["snapshot"]
+        if sid not in snapshots:                # first marker: record now
+            record(sid)
+        snapshots[sid]["recording"].discard(message["from"])    # this channel is finished
+
+
 def sender(peer):
     """Background thread: deliver messages to one peer, retry until it succeeds."""
     while True:
         message = outbox[peer].get()
-        path = "/replicate" if "key" in message else "/message"
+        path = message.get("path") or ("/replicate" if "key" in message else "/message")
         request = urllib.request.Request(f"http://{peer}{path}", json.dumps(message).encode(),
                                          {"Content-Type": "application/json"})
         while True:
@@ -130,6 +173,17 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 messages = list(log)
             return self.reply(200, {"messages": messages})
+        if self.path == "/balance":
+            with lock:
+                return self.reply(200, {"balance": balance})
+        if self.path.startswith("/snapshot/"):
+            with lock:
+                snap = snapshots.get(self.path[len("/snapshot/"):])
+                if snap is None:
+                    return self.reply(404, {"error": "unknown snapshot"})
+                answer = {"done": not snap["recording"], "balance": snap["balance"],
+                          "in_flight": {k: list(v) for k, v in snap["in_flight"].items()}}
+            return self.reply(200, answer)
         if self.path.startswith("/kv/"):
             with lock:
                 versions = list(store.get(self.path[4:], []))
@@ -144,6 +198,24 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(404, {"error": "not found"})
 
     def do_POST(self):
+        global started
+        if self.path == "/transfer":            # from a client
+            data = self.body()
+            transfer(data["to"], data["amount"])
+            return self.reply(200, {"ok": True})
+        if self.path == "/snapshot":            # from a client
+            self.body()
+            with lock:
+                started += 1
+                sid = f"{NODE_ID}-{started}"
+                record(sid)
+            return self.reply(200, {"id": sid})
+        if self.path == "/money":               # from another node
+            receive_money(self.body())
+            return self.reply(200, {"ok": True})
+        if self.path == "/marker":
+            receive_marker(self.body())
+            return self.reply(200, {"ok": True})
         if self.path == "/say":                 # from a client
             say(self.body()["text"])
             return self.reply(200, {"ok": True})
